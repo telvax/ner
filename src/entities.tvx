@@ -1,0 +1,142 @@
+# Named entities with a token-classification model exported to ONNX by Optimum (`--task token-classification`), with
+# the `simple` aggregation of transformers' pipeline: the B-/I- tags of the tokens joined into entities, the score the
+# mean of their tokens', and where each entity is in the text in characters (spaCy's start_char and end_char).
+from std.onnx import OnnxModel, OnnxValue
+from std.tokenize import Tokenizer
+
+# config.json of the model: the label of each class.
+type ModelConfig:
+    id2label: Map[Text, Text]
+
+type Recognizer:
+    model: OnnxModel
+    tokenizer: Tokenizer
+    labels: List[Text]
+    # The label to report for each entity type of the model (`PER` -> `PERSON`); a type left out keeps its name.
+    rename: Map[Text, Text]
+    cls: Int
+    sep: Int
+
+type Entity:
+    start: Int
+    end: Int
+    label: Text
+    score: Float
+    text: Text
+
+# The model of `dir` (model.onnx or model_quantized.onnx, tokenizer.json, config.json).
+fn load(dir: Text, rename: Map[Text, Text]) -> Result[Recognizer, Text]:
+    let c: Result[ModelConfig, Text] = std.json.parse(std.fs.read(std.path.join(dir, "config.json"))?)
+    let config = c?
+    var labels: List[Text] = []
+    for i in range(std.math.to_int(config.id2label.len())):
+        labels.push(config.id2label.get(f"{i}").unwrap_or("O"))
+    var file = std.path.join(dir, "model_quantized.onnx")
+    if not std.fs.exists(file):
+        file = std.path.join(dir, "model.onnx")
+    let tokenizer = std.tokenize.load(std.path.join(dir, "tokenizer.json"))?
+    Ok(Recognizer(
+        model: std.onnx.load(file)?,
+        tokenizer: tokenizer,
+        labels: labels,
+        rename: rename,
+        cls: tokenizer.id_of("[CLS]").unwrap_or(101),
+        sep: tokenizer.id_of("[SEP]").unwrap_or(102),
+    ))
+
+fn ones(n: Int) -> List[Int]:
+    var out: List[Int] = []
+    for i in range(n):
+        out.push(1)
+    out
+
+# The best class and its probability for each of `ids` (the tokens of the text, without [CLS] and [SEP]).
+fn classify(r: Recognizer, ids: List[Int]) -> Result[List[(Int, Float)], Text]:
+    let window = 510
+    let stride = 382
+    let n = std.math.to_int(ids.len())
+    var best: List[(Int, Float)] = []
+    var margin: List[Int] = []
+    for i in range(n):
+        best.push((0, 0.0))
+        margin.push(-1)
+    var start = 0
+    while True:
+        let end = std.math.min(start + window, n)
+        var chunk: List[Int] = [r.cls]
+        for i in range(start, end):
+            chunk.push(ids.get(i).unwrap())
+        chunk.push(r.sep)
+        let m = std.math.to_int(chunk.len())
+        let inputs: Map[Text, OnnxValue] = std.map.new()
+        inputs.insert("input_ids", std.onnx.ints(chunk, [1, m]))
+        inputs.insert("attention_mask", std.onnx.ints(ones(m), [1, m]))
+        let out = r.model.run(inputs)?
+        let logits = out.get("logits").unwrap()
+        let rows = logits.top_k(1, "softmax")
+        # A token takes the answer of the window where it is furthest from an edge.
+        for i in range(start, end):
+            let row = rows.get(i - start + 1).unwrap()
+            let edge = std.math.min(i - start, end - 1 - i)
+            if edge > margin.get(i).unwrap():
+                best[i] = row.get(0).unwrap()
+                margin[i] = edge
+        if end >= n:
+            break
+        start = start + stride
+    Ok(best)
+
+fn tag_of(label: Text) -> (Text, Text):
+    if label.starts_with("B-") or label.starts_with("I-"):
+        return (label.slice(0, 1), label.slice(2, std.math.to_int(label.len())))
+    ("I", label)
+
+# The entities of `text`, in order.
+fn entities(r: Recognizer, text: Text) -> Result[List[Entity], Text]:
+    let enc = r.tokenizer.encode(text)?
+    # Without the special tokens the tokenizer added ([CLS] first, [SEP] last).
+    let all_ids = enc.ids()
+    let all_offsets = enc.offsets()
+    let words = enc.words()
+    var ids: List[Int] = []
+    var offsets: List[(Int, Int)] = []
+    var i = 0
+    for w in words:
+        if w.is_some():
+            ids.push(all_ids.get(i).unwrap())
+            offsets.push(all_offsets.get(i).unwrap())
+        i = i + 1
+    let classes = classify(r, ids)?
+    var out: List[Entity] = []
+    # The group being built: its type, start, end and scores.
+    var group_type = ""
+    var group_start = 0
+    var group_end = 0
+    var group_scores: List[Float] = []
+    var j = 0
+    for (cls, score) in classes:
+        let label = r.labels.get(cls).unwrap_or("O")
+        let (start, end) = offsets.get(j).unwrap()
+        if label == "O":
+            if not group_scores.is_empty():
+                out.push(entity(r, text, group_type, group_start, group_end, group_scores))
+                group_scores = []
+        else:
+            let (bi, kind) = tag_of(label)
+            if not group_scores.is_empty() and kind == group_type and bi != "B":
+                group_end = end
+                group_scores.push(score)
+            else:
+                if not group_scores.is_empty():
+                    out.push(entity(r, text, group_type, group_start, group_end, group_scores))
+                group_type = kind
+                group_start = start
+                group_end = end
+                group_scores = [score]
+        j = j + 1
+    if not group_scores.is_empty():
+        out.push(entity(r, text, group_type, group_start, group_end, group_scores))
+    Ok(out)
+
+fn entity(r: Recognizer, text: Text, kind: Text, start: Int, end: Int, scores: List[Float]) -> Entity:
+    Entity(start: start, end: end, label: r.rename.get(kind).unwrap_or(kind), score: std.iter.sum(scores) / std.math.to_float(scores.len()), text: text.chars().skip(start).take(end - start) |> std.text.join(""))

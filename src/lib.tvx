@@ -1,0 +1,2 @@
+# The ner package: `ner.load(dir, labels)` and `entities(recognizer, text)`.
+from entities import load, entities, Recognizer, Entity
